@@ -10,21 +10,20 @@ use RuntimeException;
 
 class FileStorageTest extends TestCase
 {
-    private string $tempFile;
+    private string $directory;
     private FileStorage $storage;
 
     protected function setUp(): void
     {
-        // Create a unique temp path but do not create the file - FileStorage must create it.
-        $this->tempFile = tempnam(sys_get_temp_dir(), 'fail_sentry_test_') . '.json';
-        $this->storage = new FileStorage($this->tempFile);
+        // A unique path, not created: FileStorage must create the directory.
+        $this->directory = sys_get_temp_dir() . '/fail_sentry_test_' . uniqid('', true);
+        $this->storage = new FileStorage($this->directory);
     }
 
     protected function tearDown(): void
     {
-        if (file_exists($this->tempFile)) {
-            unlink($this->tempFile);
-        }
+        array_map(unlink(...), glob($this->directory . '/*') ?: []);
+        @rmdir($this->directory);
     }
 
     // -------------------------------------------------------------------------
@@ -150,90 +149,135 @@ class FileStorageTest extends TestCase
     // File / directory handling
     // -------------------------------------------------------------------------
 
-    public function testCreatesFileIfItDoesNotExist(): void
+    public function testCreatesOneFilePerAddress(): void
     {
-        $this->assertFileDoesNotExist($this->tempFile);
+        $this->assertDirectoryDoesNotExist($this->directory);
 
         $this->storage->blockIp('1.2.3.4', 3600);
+        $this->storage->addFailure('2001:db8::/64', 3600);
 
-        $this->assertFileExists($this->tempFile);
+        $this->assertFileExists($this->directory . '/1.2.3.4.log');
+        $this->assertFileExists($this->directory . '/2001-db8--_64.log');
     }
 
-    public function testCreatesNestedDirectoryIfItDoesNotExist(): void
+    public function testReadsCreateNothing(): void
     {
-        $tempDir = sys_get_temp_dir() . '/fail_sentry_test_' . uniqid();
-        $filePath = $tempDir . '/nested/sub/storage.json';
+        $this->storage->isBlocked('1.2.3.4');
+        $this->storage->countFailures('1.2.3.4');
+        $this->storage->resetFailures('1.2.3.4');
 
-        try {
-            $storage = new FileStorage($filePath);
-            $storage->blockIp('1.2.3.4', 3600);
-
-            $this->assertFileExists($filePath);
-        } finally {
-            if (file_exists($filePath)) {
-                unlink($filePath);
-            }
-
-            foreach (['/nested/sub', '/nested', ''] as $suffix) {
-                $dir = $tempDir . $suffix;
-                if (is_dir($dir)) {
-                    rmdir($dir);
-                }
-            }
-        }
+        $this->assertDirectoryDoesNotExist($this->directory);
     }
 
-    public function testThrowsRuntimeExceptionWhenFileCannotBeOpened(): void
+    public function testKeyCannotEscapeTheDirectory(): void
     {
+        $this->storage->blockIp('../../evil', 3600);
+
+        $this->assertTrue($this->storage->isBlocked('../../evil'));
+        $this->assertCount(1, glob($this->directory . '/*.log') ?: []);
+    }
+
+    public function testThrowsWhenTheDirectoryCannotBeCreated(): void
+    {
+        $this->storage->blockIp('1.2.3.4', 3600);
+        $storage = new FileStorage($this->directory . '/1.2.3.4.log/sub');
+
         $this->expectException(RuntimeException::class);
 
-        // Pointing to a path where the parent is a file, not a directory, makes mkdir fail.
-        $filePath = $this->tempFile . '/invalid/path.json';
-        // Create the temp file so the path component is a file, not a dir.
-        file_put_contents($this->tempFile, '');
-
-        $storage = new FileStorage($filePath);
         $storage->blockIp('1.2.3.4', 3600);
     }
 
+    public function testExistingFileIsRejected(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+
+        new FileStorage(__FILE__);
+    }
+
     // -------------------------------------------------------------------------
-    // File size and writes
+    // Robustness
     // -------------------------------------------------------------------------
 
-    public function testExpiredEntriesOfEveryIpAreDroppedAtTheNextWrite(): void
+    public function testInterruptedWriteLosesNothing(): void
+    {
+        $this->storage->blockIp('1.2.3.4', 3600);
+        $this->storage->addFailure('1.2.3.4', 3600);
+        file_put_contents($this->directory . '/1.2.3.4.log', 'F 99', FILE_APPEND);
+
+        $this->storage->addFailure('1.2.3.4', 3600);
+
+        $this->assertTrue($this->storage->isBlocked('1.2.3.4'));
+        $this->assertSame(2, $this->storage->countFailures('1.2.3.4'));
+    }
+
+    public function testResetFailuresKeepsTheBlock(): void
+    {
+        $this->storage->addFailure('1.2.3.4', 3600);
+        $this->storage->blockIp('1.2.3.4', 3600);
+        $this->storage->resetFailures('1.2.3.4');
+
+        $this->assertTrue($this->storage->isBlocked('1.2.3.4'));
+        $this->assertSame(0, $this->storage->countFailures('1.2.3.4'));
+    }
+
+    public function testLongJournalIsCompacted(): void
+    {
+        for ($i = 0; $i < 400; $i++) {
+            $this->storage->addFailure('1.2.3.4', -1);
+        }
+        $this->storage->addFailure('1.2.3.4', 3600);
+
+        $this->assertLessThan(5000, filesize($this->directory . '/1.2.3.4.log'));
+        $this->assertSame(1, $this->storage->countFailures('1.2.3.4'));
+    }
+
+    public function testCleanUpRemovesOnlyExpiredFiles(): void
     {
         $this->storage->addFailure('1.1.1.1', -1);
-        $this->storage->blockIp('2.2.2.2', -1);
-        $this->storage->addFailure('3.3.3.3', 3600);
+        $this->storage->blockIp('2.2.2.2', 3600);
+        $this->storage->addFailure('2.2.2.2', -1);
 
-        $content = (string) file_get_contents($this->tempFile);
+        $this->storage->cleanUp();
 
-        $this->assertStringNotContainsString('1.1.1.1', $content);
-        $this->assertStringNotContainsString('2.2.2.2', $content);
-        $this->assertStringContainsString('3.3.3.3', $content);
+        $this->assertFileDoesNotExist($this->directory . '/1.1.1.1.log');
+        $this->assertTrue($this->storage->isBlocked('2.2.2.2'));
     }
 
-    public function testReadsDoNotRewriteTheFile(): void
+    public function testABlockSurvivesTheCleanUp(): void
     {
         $this->storage->addFailure('1.2.3.4', 3600);
-        $before = (string) file_get_contents($this->tempFile);
-        file_put_contents($this->tempFile, $before . "\n");
+        $this->storage->blockIp('1.2.3.4', 3600);
+        $this->storage->resetFailures('1.2.3.4');
+        clearstatcache();
+        $path = $this->directory . '/1.2.3.4.log';
+        $this->assertGreaterThan(time() + 3000, filemtime($path));
 
-        $this->storage->isBlocked('1.2.3.4');
-        $this->storage->countFailures('1.2.3.4');
-        $this->storage->resetFailures('5.6.7.8');
+        // Whatever the date of the file, copied or restored for instance
+        touch($path, time() - 10);
+        $this->storage->cleanUp();
 
-        $this->assertSame($before . "\n", file_get_contents($this->tempFile));
+        $this->assertTrue($this->storage->isBlocked('1.2.3.4'));
     }
 
-    public function testCorruptedFileIsTreatedAsEmpty(): void
+    public function testDirectoryNameMayContainBrackets(): void
     {
-        file_put_contents($this->tempFile, '{not json');
+        $directory = $this->directory . '[1]';
+        $storage = new FileStorage($directory);
+        $storage->addFailure('1.2.3.4', -1);
+        $storage->cleanUp();
 
-        $this->assertFalse($this->storage->isBlocked('1.2.3.4'));
-        $this->assertSame(0, $this->storage->countFailures('1.2.3.4'));
+        $this->assertSame(['.', '..'], scandir($directory));
+        rmdir($directory);
+    }
 
-        $this->storage->addFailure('1.2.3.4', 3600);
-        $this->assertSame(1, $this->storage->countFailures('1.2.3.4'));
+    public function testResetWithoutFailureLeavesTheFileUntouched(): void
+    {
+        $this->storage->blockIp('1.2.3.4', 3600);
+        $path = $this->directory . '/1.2.3.4.log';
+        touch($path, 1000);
+        $this->storage->resetFailures('1.2.3.4');
+        clearstatcache();
+
+        $this->assertSame(1000, filemtime($path));
     }
 }

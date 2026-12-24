@@ -17,8 +17,14 @@ class FailSentryMiddleware implements MiddlewareInterface
 {
     private const int MIN_STATUS_CODE = 100;
     private const int MAX_STATUS_CODE = 599;
-    private const int BITS_PER_BYTE = 8;
-    private const int BYTE_MASK = 0xFF;
+    private const int IPV6_BITS = 128;
+    private const int DEFAULT_IPV6_PREFIX = 64;
+
+    /** @var list<IpRange> */
+    private readonly array $whitelist;
+
+    /** @var list<IpRange> */
+    private readonly array $proxies;
 
     /**
      * @param StorageInterface                         $storage
@@ -38,7 +44,9 @@ class FailSentryMiddleware implements MiddlewareInterface
      * @param string[]                                 $whitelistedIps
      *   IP addresses or CIDR ranges never blocked.
      * @param string[]                                 $trustedProxies
-     *   Trusted proxy IPs or CIDR ranges for header resolution.
+     *   Trusted proxy IPs or CIDR ranges for header resolution. Mandatory behind a reverse proxy
+     *   (or $ipAttribute): otherwise every visitor shares the address of the proxy, and one
+     *   attacker gets everybody blocked. A trusted proxy itself is never blocked.
      * @param bool                                     $failOpenOnStorageError
      *   When true (default): pass through on unresolvable IP or storage error.
      *   When false: block on any uncertainty (unresolvable IP or storage error).
@@ -50,6 +58,13 @@ class FailSentryMiddleware implements MiddlewareInterface
      *   Name of a request attribute holding the client IP already resolved upstream (e.g.
      *   'client_ip' set by gadwinn/trusted-proxy-middleware). When the request carries a valid IP
      *   in that attribute, it replaces the internal resolution (REMOTE_ADDR and trusted proxies).
+     * @param int                                      $ipv6Prefix
+     *   Length of the IPv6 network counted and blocked as a whole (default: 64). A single
+     *   customer owns a whole /64: counting its addresses one by one would never block anyone.
+     * @param (\Closure(Throwable): void)|null         $onStorageError
+     *   Called when the storage fails, the sentry being then blind. Default: PHP's error_log().
+     *
+     * @throws InvalidArgumentException On an invalid number, status code, IP address or CIDR range.
      */
     public function __construct(
         private readonly StorageInterface $storage,
@@ -59,12 +74,21 @@ class FailSentryMiddleware implements MiddlewareInterface
         private readonly int $failureTtl = 3600,
         private readonly array $failureCodes = [400, 401, 403, 405, 422, 429],
         private readonly \Closure|null $failureDetector = null,
-        private readonly array $whitelistedIps = [],
-        private readonly array $trustedProxies = [],
+        array $whitelistedIps = [],
+        array $trustedProxies = [],
         private readonly bool $failOpenOnStorageError = true,
         private readonly bool $resetOnSuccess = false,
         private readonly ?string $ipAttribute = null,
+        private readonly int $ipv6Prefix = self::DEFAULT_IPV6_PREFIX,
+        private readonly ?\Closure $onStorageError = null,
     ) {
+        $this->whitelist = array_map(IpRange::parse(...), array_values($whitelistedIps));
+        $this->proxies = array_map(IpRange::parse(...), array_values($trustedProxies));
+
+        if ($this->ipv6Prefix < 1 || $this->ipv6Prefix > self::IPV6_BITS) {
+            throw new InvalidArgumentException('ipv6Prefix must be between 1 and 128.');
+        }
+
         if ($this->maxAttempts < 1) {
             throw new InvalidArgumentException('maxAttempts must be greater than 0.');
         }
@@ -98,10 +122,11 @@ class FailSentryMiddleware implements MiddlewareInterface
                 : $this->createBlockedResponse();
         }
 
-        if ($this->matchesAny($ip, $this->whitelistedIps)) {
+        if ($this->matchesAny($ip, $this->whitelist) || $this->matchesAny($ip, $this->proxies)) {
             return $handler->handle($request);
         }
 
+        $ip = IpRange::groupIpv6($ip, $this->ipv6Prefix);
         $isBlocked = $this->safeIsBlocked($ip);
 
         if ($isBlocked === true) {
@@ -122,9 +147,10 @@ class FailSentryMiddleware implements MiddlewareInterface
             }
 
             if ($currentFailures >= $this->maxAttempts) {
-                $didBlock = $this->safeBlockIp($ip);
-
-                if ($didBlock === false && $this->failOpenOnStorageError) {
+                if ($this->safeBlockIp($ip)) {
+                    // Once the block is over, the count starts again from zero
+                    $this->safeResetFailures($ip);
+                } elseif ($this->failOpenOnStorageError) {
                     return $response;
                 }
 
@@ -147,148 +173,65 @@ class FailSentryMiddleware implements MiddlewareInterface
      *
      * A valid IP found in the $ipAttribute request attribute, when configured, wins.
      * Returns null when REMOTE_ADDR is absent or not a valid IP address.
-     * When behind a trusted proxy and all XFF candidates are trusted proxies or
-     * invalid, falls back to X-Real-IP then to the REMOTE_ADDR of the proxy itself.
+     * Behind a trusted proxy, X-Forwarded-For gives the client; without a usable entry, the
+     * last known proxy is returned (it is never blocked).
      */
     private function resolveIp(ServerRequestInterface $request): ?string
     {
         if ($this->ipAttribute !== null) {
             $attribute = $request->getAttribute($this->ipAttribute);
-            $resolved = is_string($attribute) ? $this->normalizeIp($attribute) : null;
+            $resolved = is_string($attribute) ? IpRange::normalize($attribute) : null;
 
             if ($resolved !== null) {
                 return $resolved;
             }
         }
 
-        $serverParams = $request->getServerParams();
-        $remoteAddrRaw = $serverParams['REMOTE_ADDR'] ?? null;
-        $remoteAddr = is_string($remoteAddrRaw) ? trim($remoteAddrRaw) : '';
-        $validatedRemoteAddr = $this->normalizeIp($remoteAddr);
+        $remoteAddr = $request->getServerParams()['REMOTE_ADDR'] ?? null;
+        $ip = is_string($remoteAddr) ? IpRange::normalize($remoteAddr) : null;
 
-        if ($validatedRemoteAddr === null) {
-            return null;
+        if ($ip === null || !$this->matchesAny($ip, $this->proxies)) {
+            return $ip;
         }
 
-        if ($this->trustedProxies === [] || !$this->matchesAny($validatedRemoteAddr, $this->trustedProxies)) {
-            return $validatedRemoteAddr;
-        }
+        // From right to left, each proxy vouching for the previous address: the first one which is
+        // not a proxy is the client. What stands on the left of an invalid entry was sent by the
+        // client, who could write anything there.
+        foreach (array_reverse(explode(',', $request->getHeaderLine('X-Forwarded-For'))) as $entry) {
+            $candidate = IpRange::normalize($this->stripPort(trim($entry)));
+            if ($candidate === null) {
+                break;
+            }
 
-        $forwardedFor = $request->getHeaderLine('X-Forwarded-For');
-
-        if ($forwardedFor !== '') {
-            // Walk from right to left and return the first IP that is not a trusted proxy.
-            $candidates = array_reverse(
-                array_map(static fn (string $s): string => trim($s), explode(',', $forwardedFor))
-            );
-
-            foreach ($candidates as $candidate) {
-                $normalized = $this->normalizeIp($candidate);
-
-                if ($normalized !== null && !$this->matchesAny($normalized, $this->trustedProxies)) {
-                    return $normalized;
-                }
+            $ip = $candidate;
+            if (!$this->matchesAny($ip, $this->proxies)) {
+                break;
             }
         }
 
-        $realIp = trim($request->getHeaderLine('X-Real-IP'));
-        $validatedRealIp = $this->normalizeIp($realIp);
-
-        if ($validatedRealIp !== null) {
-            return $validatedRealIp;
-        }
-
-        return $validatedRemoteAddr;
+        return $ip;
     }
 
     /**
-     * Returns true if the given IP matches any entry in the pool.
-     * Entries may be exact IPs or CIDR ranges (IPv4 and IPv6).
-     *
-     * @param string[] $pool
+     * Removes the port some proxies append to an address ("1.2.3.4:5678", "[::1]:80").
      */
-    private function matchesAny(string $ip, array $pool): bool
+    private function stripPort(string $address): string
     {
-        foreach ($pool as $entry) {
-            $candidate = trim($entry);
+        return preg_replace('/^(?:\[([^\]]+)\]|([0-9.]+))(?::\d+)?$/D', '$1$2', $address) ?? $address;
+    }
 
-            if ($candidate === '') {
-                continue;
-            }
-
-            if (str_contains($candidate, '/')) {
-                if ($this->matchesCidr($ip, $candidate)) {
-                    return true;
-                }
-
-                continue;
-            }
-
-            $normalized = $this->normalizeIp($candidate);
-
-            if ($normalized !== null && $ip === $normalized) {
+    /**
+     * @param list<IpRange> $ranges
+     */
+    private function matchesAny(string $ip, array $ranges): bool
+    {
+        foreach ($ranges as $range) {
+            if ($range->contains($ip)) {
                 return true;
             }
         }
 
         return false;
-    }
-
-    /**
-     * Tests whether an IP address falls within a CIDR range.
-     * Supports both IPv4 (e.g. 10.0.0.0/8) and IPv6 (e.g. ::1/128).
-     */
-    private function matchesCidr(string $ip, string $cidr): bool
-    {
-        if (!str_contains($cidr, '/')) {
-            return false;
-        }
-
-        [$network, $prefixLen] = explode('/', $cidr, 2);
-
-        if (!ctype_digit($prefixLen)) {
-            return false;
-        }
-
-        $normalizedIp = $this->normalizeIp($ip);
-        $normalizedNetwork = $this->normalizeIp($network);
-
-        if ($normalizedIp === null || $normalizedNetwork === null) {
-            return false;
-        }
-
-        $prefix = (int) $prefixLen;
-
-        $ipBin = inet_pton($normalizedIp);
-        $networkBin = inet_pton($normalizedNetwork);
-
-        if ($ipBin === false || $networkBin === false || strlen($ipBin) !== strlen($networkBin)) {
-            return false;
-        }
-
-        $byteLen = strlen($ipBin);
-        $maxBits = $byteLen * self::BITS_PER_BYTE;
-
-        if ($prefix < 0 || $prefix > $maxBits) {
-            return false;
-        }
-
-        $fullBytes = intdiv($prefix, self::BITS_PER_BYTE);
-        $remainingBits = $prefix % self::BITS_PER_BYTE;
-
-        if ($fullBytes > 0 && substr($ipBin, 0, $fullBytes) !== substr($networkBin, 0, $fullBytes)) {
-            return false;
-        }
-
-        if ($remainingBits > 0) {
-            $mask = self::BYTE_MASK & (self::BYTE_MASK << (self::BITS_PER_BYTE - $remainingBits));
-
-            if ((ord($ipBin[$fullBytes]) & $mask) !== (ord($networkBin[$fullBytes]) & $mask)) {
-                return false;
-            }
-        }
-
-        return true;
     }
 
     private function isFailure(ResponseInterface $response): bool
@@ -309,29 +252,13 @@ class FailSentryMiddleware implements MiddlewareInterface
             ->withHeader('Cache-Control', 'no-store');
     }
 
-    /**
-     * Validates an IP address and returns its canonical form, so that the same address
-     * always gives the same string (e.g. "0:0:0:0:0:0:0:1" and "::1").
-     */
-    private function normalizeIp(string $ip): ?string
-    {
-        $trimmed = trim($ip);
-
-        if ($trimmed === '' || filter_var($trimmed, FILTER_VALIDATE_IP) === false) {
-            return null;
-        }
-
-        $binary = inet_pton($trimmed);
-        $canonical = $binary !== false ? inet_ntop($binary) : false;
-
-        return $canonical !== false ? $canonical : null;
-    }
-
     private function safeIsBlocked(string $ip): ?bool
     {
         try {
             return $this->storage->isBlocked($ip);
-        } catch (Throwable) {
+        } catch (Throwable $e) {
+            $this->reportStorageError($e);
+
             return null;
         }
     }
@@ -342,7 +269,9 @@ class FailSentryMiddleware implements MiddlewareInterface
             $this->storage->addFailure($ip, $this->failureTtl);
 
             return $this->storage->countFailures($ip);
-        } catch (Throwable) {
+        } catch (Throwable $e) {
+            $this->reportStorageError($e);
+
             return null;
         }
     }
@@ -353,7 +282,9 @@ class FailSentryMiddleware implements MiddlewareInterface
             $this->storage->blockIp($ip, $this->blockTtl);
 
             return true;
-        } catch (Throwable) {
+        } catch (Throwable $e) {
+            $this->reportStorageError($e);
+
             return false;
         }
     }
@@ -362,8 +293,19 @@ class FailSentryMiddleware implements MiddlewareInterface
     {
         try {
             $this->storage->resetFailures($ip);
-        } catch (Throwable) {
-            // Ignore storage reset failures to preserve request flow.
+        } catch (Throwable $e) {
+            $this->reportStorageError($e);
         }
+    }
+
+    private function reportStorageError(Throwable $error): void
+    {
+        if ($this->onStorageError !== null) {
+            ($this->onStorageError)($error);
+
+            return;
+        }
+
+        error_log('fail-sentry storage error: ' . $error->getMessage());
     }
 }

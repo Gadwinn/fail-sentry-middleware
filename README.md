@@ -27,6 +27,8 @@ composer require gadwinn/fail-sentry-middleware
 
 ## Quick Start
 
+> **Behind a reverse proxy** (nginx, Traefik, Docker, a CDN...), declare it in `trustedProxies` or use `ipAttribute`. Otherwise every visitor has the address of the proxy: one attacker gets the whole site blocked.
+
 ```php
 <?php
 
@@ -34,7 +36,7 @@ declare(strict_types=1);
 
 use G\FailSentryMiddleware\FailSentryMiddleware;
 use G\FailSentryMiddleware\Storage\FileStorage;
-$storage = new FileStorage(__DIR__ . '/var/fail-sentry.json');
+$storage = new FileStorage(__DIR__ . '/var/fail-sentry');
 $responseFactory = /* any PSR-17 ResponseFactoryInterface */;
 
 $middleware = new FailSentryMiddleware(
@@ -49,6 +51,8 @@ $middleware = new FailSentryMiddleware(
 	failOpenOnStorageError: true,
 	resetOnSuccess: false,
 	ipAttribute: null,
+	ipv6Prefix: 64,
+	onStorageError: static fn (Throwable $e) => $logger->error($e->getMessage()),
 );
 ```
 
@@ -62,7 +66,7 @@ are used as usual.
 
 ```php
 $pipeline = [
-	new TrustedProxyMiddleware(['172.18.0.0/16']),          // sets the 'client_ip' attribute
+	new TrustedProxyMiddleware(['172.18.0.5']),              // sets the 'client_ip' attribute
 	new FailSentryMiddleware($storage, $responseFactory, ipAttribute: 'client_ip'),
 	// ...
 ];
@@ -70,7 +74,7 @@ $pipeline = [
 
 ## Stacking Multiple Sentries
 
-You can stack several `FailSentryMiddleware` instances in your PSR-15 pipeline to enforce independent policies per status code. Each instance must use its own storage file so that failure counters remain isolated.
+You can stack several `FailSentryMiddleware` instances in your PSR-15 pipeline to enforce independent policies per status code. Each instance must use its own storage directory so that failure counters remain isolated.
 
 ```php
 <?php
@@ -83,7 +87,7 @@ $responseFactory = /* any PSR-17 ResponseFactoryInterface */;
 
 // Aggressive rate-limit abuse: block after 5 × 429 within 15 minutes
 $sentryRateLimit = new FailSentryMiddleware(
-	storage: new FileStorage(__DIR__ . '/var/fail-sentry-429.json'),
+	storage: new FileStorage(__DIR__ . '/var/fail-sentry-429'),
 	responseFactory: $responseFactory,
 	maxAttempts: 5,
 	blockTtl: 3600,
@@ -93,7 +97,7 @@ $sentryRateLimit = new FailSentryMiddleware(
 
 // Scanning/enumeration: block after 20 × 404 within 15 minutes
 $sentryScanner = new FailSentryMiddleware(
-	storage: new FileStorage(__DIR__ . '/var/fail-sentry-404.json'),
+	storage: new FileStorage(__DIR__ . '/var/fail-sentry-404'),
 	responseFactory: $responseFactory,
 	maxAttempts: 20,
 	blockTtl: 3600,
@@ -103,7 +107,7 @@ $sentryScanner = new FailSentryMiddleware(
 
 // Broad catch-all: block after 50 auth/validation failures within 1 hour
 $sentryCatchAll = new FailSentryMiddleware(
-	storage: new FileStorage(__DIR__ . '/var/fail-sentry-auth.json'),
+	storage: new FileStorage(__DIR__ . '/var/fail-sentry-auth'),
 	responseFactory: $responseFactory,
 	maxAttempts: 50,
 	blockTtl: 86400,
@@ -111,13 +115,13 @@ $sentryCatchAll = new FailSentryMiddleware(
 	failureCodes: [401, 403, 422],
 );
 
-// Add all three to your middleware pipeline (order: strictest first)
-$app->pipe($sentryRateLimit);
+// Add all three to your middleware pipeline (the one counting 429 comes last)
 $app->pipe($sentryScanner);
 $app->pipe($sentryCatchAll);
+$app->pipe($sentryRateLimit);
 ```
 
-> Each sentry tracks failures independently. An IP blocked by one sentry is not automatically blocked by the others.
+> Each sentry tracks failures independently. An IP blocked by one sentry is not automatically blocked by the others. A sentry placed before another one sees the `429` of its blocks: only the innermost sentry should count `429`, or a short block would turn into a long one.
 
 ## How Failure Detection Works
 
@@ -137,8 +141,11 @@ $middleware = new FailSentryMiddleware(
 ## Security Notes
 
 - Client IP is resolved from `REMOTE_ADDR` by default, or read from the `ipAttribute` request attribute when configured (the middleware which sets it must be trusted).
-- Proxy headers (`X-Forwarded-For`, `X-Real-IP`) are used only when `REMOTE_ADDR` is a trusted proxy.
-- Invalid IP values are ignored to reduce spoofing and malformed input risks.
+- `X-Forwarded-For` is used only when `REMOTE_ADDR` is a trusted proxy. It is read from right to left and an invalid entry stops the reading: what stands on its left may have been written by the client. `X-Real-IP` is never read. A trusted proxy itself is never blocked.
+- An invalid address or range in `whitelistedIps` or `trustedProxies` throws an `InvalidArgumentException`.
+- IPv6 addresses are counted and blocked by /64 network (`ipv6Prefix`), the smallest block a customer gets.
+- Only responses are counted: an exception thrown by the application is not a failure. Place the middleware that turns exceptions into responses *after* this one.
+- A storage failure is reported to `onStorageError` (`error_log()` by default); `failOpenOnStorageError` then decides what happens to the request.
 - IP addresses are compared and stored in canonical form (`0:0:0:0:0:0:0:1` and `::1` are the same address).
 - Failures expire with `failureTtl` only: a valid request slipped between attempts does not clear them. Pass `resetOnSuccess: true` to count *consecutive* failures instead (friendlier, but easier to evade).
 - `404` is not a failure by default (a missing favicon or a dead link would block ordinary visitors): add it to `failureCodes` in a dedicated sentry with a high `maxAttempts` to catch scanners, as shown above.
@@ -154,7 +161,7 @@ Any backend must implement:
 - `blockIp(string $ip, int $ttl): void`
 - `resetFailures(string $ip): void`
 
-`FileStorage` keeps everything in one JSON file protected by an exclusive lock. Expired failures and blocks are dropped at each write, and the file is only written when something changes. It suits small to medium traffic; implement `StorageInterface` (Redis, APCu…) for more.
+`FileStorage` keeps one small file per address in its directory, so that an ordinary visitor only costs a file lookup, whatever the number of addresses under watch. Expired files are removed from time to time (or call `cleanUp()` from a scheduled task). To unblock an address by hand, delete its file (`1.2.3.4.log`, `2001-db8--_64.log`). With several web servers, implement `StorageInterface` on a shared storage (Redis...).
 
 ## Development
 
