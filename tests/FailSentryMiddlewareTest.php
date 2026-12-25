@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace G\FailSentryMiddleware\Tests;
 
 use G\FailSentryMiddleware\FailSentryMiddleware;
+use G\FailSentryMiddleware\Storage\FileStorage;
 use G\FailSentryMiddleware\Storage\StorageInterface;
 use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
@@ -14,6 +15,7 @@ use Psr\Http\Message\ServerRequestInterface;
 use Psr\Http\Server\RequestHandlerInterface;
 use RuntimeException;
 
+#[\PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations]
 class FailSentryMiddlewareTest extends TestCase
 {
     /** @var StorageInterface&MockObject */
@@ -268,7 +270,7 @@ class FailSentryMiddlewareTest extends TestCase
         $middleware->process($request, $this->handler);
     }
 
-    public function testIpResolvedFromXRealIpWhenXForwardedForIsEmpty(): void
+    public function testXRealIpIsNeverTrusted(): void
     {
         $response = $this->createStub(ResponseInterface::class);
         $response->method('getStatusCode')->willReturn(200);
@@ -280,9 +282,10 @@ class FailSentryMiddlewareTest extends TestCase
             ['X-Real-IP', '9.9.9.9'],
         ]);
 
-        $this->storage->expects($this->atLeastOnce())->method('isBlocked')->with('9.9.9.9')->willReturn(false);
+        // The trusted proxy itself is never counted nor blocked
+        $this->storage->expects($this->never())->method('isBlocked');
         $this->handler->expects($this->atLeastOnce())->method('handle')->willReturn($response);
-        $this->storage->expects($this->once())->method('resetFailures')->with('9.9.9.9');
+        $this->storage->expects($this->never())->method('resetFailures');
 
         $middleware = new FailSentryMiddleware(
             storage: $this->storage,
@@ -449,7 +452,7 @@ class FailSentryMiddlewareTest extends TestCase
         $request->method('getServerParams')->willReturn(['REMOTE_ADDR' => '2001:0DB8:0:0:0:0:0:0001']);
         $request->method('getHeaderLine')->willReturn('');
 
-        $this->storage->expects($this->once())->method('isBlocked')->with('2001:db8::1')->willReturn(true);
+        $this->storage->expects($this->once())->method('isBlocked')->with('2001:db8::/64')->willReturn(true);
         $this->handler->expects($this->never())->method('handle');
 
         $middleware = new FailSentryMiddleware(storage: $this->storage, responseFactory: $this->responseFactory);
@@ -495,20 +498,22 @@ class FailSentryMiddlewareTest extends TestCase
         $this->assertSame($handlerResponse, $middleware->process($request, $this->handler));
     }
 
-    public function testMalformedCidrPrefixNeverMatches(): void
+    #[\PHPUnit\Framework\Attributes\DataProvider('invalidRanges')]
+    public function testInvalidRangeIsRejected(string $range): void
     {
-        $this->storage->expects($this->exactly(3))->method('isBlocked')->willReturn(true);
-        $this->handler->expects($this->never())->method('handle');
+        $this->expectException(\InvalidArgumentException::class);
 
-        foreach (['1.2.3.0/2e1', '1.2.3.0/24.0', '1.2.3.0/ 24'] as $range) {
-            $middleware = new FailSentryMiddleware(
-                storage: $this->storage,
-                responseFactory: $this->responseFactory,
-                whitelistedIps: [$range],
-            );
+        new FailSentryMiddleware(
+            $this->createStub(StorageInterface::class),
+            $this->responseFactory,
+            trustedProxies: [$range],
+        );
+    }
 
-            $this->assertSame($this->blockedResponse, $middleware->process($this->request, $this->handler));
-        }
+    /** @return list<array{string}> */
+    public static function invalidRanges(): array
+    {
+        return [['1.2.3.0/2e1'], ['1.2.3.0/24.0'], ['1.2.3.0/ 24'], ['172.18.0/16'], ['1.2.3.4/33'], ['::/129'], ['']];
     }
 
     // -------------------------------------------------------------------------
@@ -566,7 +571,7 @@ class FailSentryMiddlewareTest extends TestCase
         $response = $this->createStub(ResponseInterface::class);
         $response->method('getStatusCode')->willReturn(200);
 
-        $this->storage->expects($this->once())->method('isBlocked')->with('2001:db8::1')->willReturn(false);
+        $this->storage->expects($this->once())->method('isBlocked')->with('2001:db8::/64')->willReturn(false);
         $this->handler->expects($this->atLeastOnce())->method('handle')->willReturn($response);
 
         $middleware = new FailSentryMiddleware(
@@ -608,5 +613,135 @@ class FailSentryMiddlewareTest extends TestCase
         $middleware = new FailSentryMiddleware(storage: $this->storage, responseFactory: $this->responseFactory);
 
         $middleware->process($this->requestWithAttributes('10.0.0.1', ['client_ip' => '1.2.3.4']), $this->handler);
+    }
+
+    // --- real storage
+
+    /**
+     * @param array<string, mixed>                  $options
+     * @param \Closure(int): array{string, string} $address REMOTE_ADDR and X-Forwarded-For of each request
+     *
+     * @return list<int> Number of the requests that reached the handler
+     */
+    private function handledRequests(array $options, \Closure $address, int $requests = 20): array
+    {
+        $directory = sys_get_temp_dir() . '/fail_sentry_' . uniqid('', true);
+        $failure = $this->createStub(ResponseInterface::class);
+        $failure->method('getStatusCode')->willReturn(401);
+        $handled = [];
+        $middleware = new FailSentryMiddleware(new FileStorage($directory), $this->responseFactory, ...$options);
+
+        for ($i = 1; $i <= $requests; $i++) {
+            [$remoteAddr, $forwardedFor] = $address($i);
+            $request = $this->createStub(ServerRequestInterface::class);
+            $request->method('getServerParams')->willReturn(['REMOTE_ADDR' => $remoteAddr]);
+            $request->method('getHeaderLine')->willReturn($forwardedFor);
+            $handler = $this->createStub(RequestHandlerInterface::class);
+            $handler->method('handle')->willReturnCallback(static function () use (&$handled, $i, $failure) {
+                $handled[] = $i;
+
+                return $failure;
+            });
+            $middleware->process($request, $handler);
+        }
+
+        array_map(unlink(...), glob($directory . '/*') ?: []);
+        @rmdir($directory);
+
+        return $handled;
+    }
+
+    public function testAddressesOfTheSameIpv6NetworkAreCountedTogether(): void
+    {
+        $address = static fn (int $i): array => ['2001:db8:0:1::' . dechex($i), ''];
+
+        $this->assertCount(5, $this->handledRequests([], $address));
+        $this->assertCount(20, $this->handledRequests(['ipv6Prefix' => 128], $address));
+    }
+
+    public function testForgedForwardedForDoesNotEvadeTheBlock(): void
+    {
+        $options = ['trustedProxies' => ['10.0.0.1']];
+
+        foreach (['1.2.3.4:5678', '1.2.3.4', '[2001:db8::1]:443'] as $client) {
+            $address = static fn (int $i): array => ['10.0.0.1', "9.9.9.$i, $client"];
+            $this->assertCount(5, $this->handledRequests($options, $address), $client);
+        }
+    }
+
+    public function testIpv4MappedAddressIsAnIpv4Address(): void
+    {
+        $this->assertCount(20, $this->handledRequests(
+            ['whitelistedIps' => ['10.0.0.0/8']],
+            static fn (): array => ['::ffff:10.1.1.1', '']
+        ));
+        $this->assertCount(5, $this->handledRequests(
+            ['trustedProxies' => ['::ffff:10.0.0.0/104']],
+            static fn (): array => ['10.0.0.1', '1.2.3.4']
+        ));
+    }
+
+    public function testStorageErrorIsReported(): void
+    {
+        $this->storage->expects($this->once())->method('isBlocked')->willThrowException(new \RuntimeException('disk'));
+        $response = $this->createStub(ResponseInterface::class);
+        $response->method('getStatusCode')->willReturn(200);
+        $this->handler->expects($this->once())->method('handle')->willReturn($response);
+        $errors = [];
+
+        $middleware = new FailSentryMiddleware(
+            $this->storage,
+            $this->responseFactory,
+            onStorageError: static function (\Throwable $e) use (&$errors): void {
+                $errors[] = $e->getMessage();
+            },
+        );
+        $middleware->process($this->request, $this->handler);
+
+        $this->assertSame(['disk'], $errors);
+    }
+
+    public function testIpv6PrefixIsValidated(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+
+        new FailSentryMiddleware($this->createStub(StorageInterface::class), $this->responseFactory, ipv6Prefix: 0);
+    }
+
+    public function testAnInvalidForwardedEntryStopsTheReading(): void
+    {
+        // Written by the client on the left of what the proxy added: never read
+        $address = static fn (int $i): array => ['10.0.0.1', "9.9.9.$i, unknown, 10.0.0.2"];
+
+        $this->assertCount(20, $this->handledRequests(['trustedProxies' => ['10.0.0.0/8']], $address));
+
+        $this->storage->expects($this->once())->method('isBlocked')->with('10.0.0.2')->willReturn(true);
+        $this->handler->expects($this->never())->method('handle');
+        $request = $this->createStub(ServerRequestInterface::class);
+        $request->method('getServerParams')->willReturn(['REMOTE_ADDR' => '10.0.0.1']);
+        $request->method('getHeaderLine')->willReturn('9.9.9.9, unknown, 10.0.0.2');
+        (new FailSentryMiddleware($this->storage, $this->responseFactory, trustedProxies: ['10.0.0.1']))
+            ->process($request, $this->handler);
+    }
+
+    public function testFailuresAreForgottenOnlyOnceTheAddressIsBlocked(): void
+    {
+        $failure = $this->createStub(ResponseInterface::class);
+        $failure->method('getStatusCode')->willReturn(401);
+
+        foreach ([true, false] as $blocks) {
+            $storage = $this->createMock(StorageInterface::class);
+            $storage->method('isBlocked')->willReturn(false);
+            $storage->method('countFailures')->willReturn(5);
+            if (!$blocks) {
+                $storage->method('blockIp')->willThrowException(new \RuntimeException('disk'));
+            }
+            $storage->expects($this->exactly($blocks ? 1 : 0))->method('resetFailures');
+            $handler = $this->createStub(RequestHandlerInterface::class);
+            $handler->method('handle')->willReturn($failure);
+
+            (new FailSentryMiddleware($storage, $this->responseFactory, onStorageError: static fn () => null))
+                ->process($this->request, $handler);
+        }
     }
 }
