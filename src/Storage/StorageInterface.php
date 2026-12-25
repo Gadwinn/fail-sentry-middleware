@@ -4,6 +4,10 @@ declare(strict_types=1);
 
 namespace G\FailSentryMiddleware\Storage;
 
+/**
+ * Failures and blocks by address. The address is in canonical form: an IPv4 address, or by default the
+ * IPv6 network ("2001:db8::/64") counted as a whole.
+ */
 interface StorageInterface
 {
     /**
